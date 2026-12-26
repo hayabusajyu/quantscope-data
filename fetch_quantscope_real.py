@@ -1,49 +1,86 @@
 #!/usr/bin/env python3
 """
-QuantScope Pro — 大規模実データ一括取得スクリプト (500〜4,500+ 実在銘柄対応)
+QuantScope Pro — 全世界10,000〜12,000+銘柄 実データ並列取得スクリプト
 
-東証全銘柄(JPX公式Excel) + S&P500(Wikipedia) を自動取得し、
-yfinance で実際の過去1年OHLCV日足データをバッチダウンロード。
-架空値・乱数は一切使わず、実測データから指標を計算して
-QuantScope Pro v27.2 のタブ6「CSV/JSON一括インポート」でそのまま読み込める JSON を出力します。
+【シャード構成（GitHub Actions で4並列実行）】
+  --shard jp        : JPX公式Excel（東証全上場内国株式 約4,000銘柄）
+  --shard us_nasdaq : Nasdaq Trader公式 nasdaqlisted.txt（NASDAQ全普通株 約3,000+銘柄）
+  --shard us_other  : Nasdaq Trader公式 otherlisted.txt（NYSE/AMEX全普通株 約2,500+銘柄）
+  --shard global    : 欧州(FTSE100/250, DAX, MDAX, CAC40, IBEX35, FTSE MIB, AEX, SMI, OMX30)
+                      + アジア(Hang Seng, Nifty50/Next50, ASX200, STI, TW15, KR15)
+                      + 米州(TSX60, Ibovespa)
+  --merge-dir DIR   : 出力された shard_*.json を1つの quantscope_real_universe.json に統合
 
-【必要なパッケージ】
-  pip install yfinance pandas numpy requests openpyxl lxml
-
-【実行例】
-  # 米国S&P500 全約500銘柄
-  python fetch_quantscope_real.py --preset sp500
-
-  # 日本株（東証プライム/全上場から上限1,000銘柄）
-  python fetch_quantscope_real.py --preset jpx --max-jp 1000
-
-  # 米国S&P500 + 日本株（東証全約4,000銘柄）すべて一括取得
-  python fetch_quantscope_real.py --preset all --max-jp 4500
-
-  # 自前のティッカーCSV（1列目に 7203.T / NVDA など）を使う
-  python fetch_quantscope_real.py --tickers-csv my_tickers.csv
+架空値・乱数は一切使用しません。
 """
 
 from __future__ import annotations
 
 import argparse
-import datetime as dt
 import json
 import math
 import pathlib
+import re
 import sys
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional
 
 import numpy as np
 import pandas as pd
 import requests
 import yfinance as yf
 
-USER_AGENT = "Mozilla/5.0 (compatible; QuantScopeFetcher/1.0)"
+USER_AGENT = "Mozilla/5.0 (compatible; QuantScopeFetcher/3.0)"
 JPX_LIST_PAGE = "https://www.jpx.co.jp/markets/statistics-equities/misc/01.html"
-SP500_WIKI_URL = "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies"
-FRANKFURTER_V2 = "https://api.frankfurter.dev/v2/rates?base=jpy&quotes=usd,eur,twd,krw,inr,sgd,aud"
+NASDAQ_LISTED_URL = "https://www.nasdaqtrader.com/dynamic/symdir/nasdaqlisted.txt"
+OTHER_LISTED_URL = "https://www.nasdaqtrader.com/dynamic/symdir/otherlisted.txt"
+FRANKFURTER_V2 = (
+    "https://api.frankfurter.dev/v2/rates"
+    "?base=jpy&quotes=usd,eur,gbp,chf,twd,krw,hkd,cny,inr,sgd,aud,cad,sek,dkk,brl"
+)
+
+GLOBAL_CORE_EXTRA: List[Dict[str, str]] = [
+    # TW (15)
+    {"ticker": "2330.TW", "name": "TSMC", "region": "TW", "sector": "Semis", "currency": "TWD"},
+    {"ticker": "2317.TW", "name": "Hon Hai Precision", "region": "TW", "sector": "Industrials", "currency": "TWD"},
+    {"ticker": "2454.TW", "name": "MediaTek", "region": "TW", "sector": "Semis", "currency": "TWD"},
+    {"ticker": "2308.TW", "name": "Delta Electronics", "region": "TW", "sector": "PowerGrid", "currency": "TWD"},
+    {"ticker": "2382.TW", "name": "Quanta Computer", "region": "TW", "sector": "Industrials", "currency": "TWD"},
+    {"ticker": "3711.TW", "name": "ASE Technology", "region": "TW", "sector": "Semis", "currency": "TWD"},
+    {"ticker": "2303.TW", "name": "UMC", "region": "TW", "sector": "Semis", "currency": "TWD"},
+    {"ticker": "2881.TW", "name": "Fubon Financial", "region": "TW", "sector": "FinTech", "currency": "TWD"},
+    {"ticker": "2882.TW", "name": "Cathay Financial", "region": "TW", "sector": "FinTech", "currency": "TWD"},
+    {"ticker": "2891.TW", "name": "CTBC Financial", "region": "TW", "sector": "FinTech", "currency": "TWD"},
+    {"ticker": "2886.TW", "name": "Mega Financial", "region": "TW", "sector": "FinTech", "currency": "TWD"},
+    {"ticker": "2412.TW", "name": "Chunghwa Telecom", "region": "TW", "sector": "PowerGrid", "currency": "TWD"},
+    {"ticker": "1301.TW", "name": "Formosa Plastics", "region": "TW", "sector": "Materials", "currency": "TWD"},
+    {"ticker": "2002.TW", "name": "China Steel", "region": "TW", "sector": "Materials", "currency": "TWD"},
+    {"ticker": "6669.TW", "name": "Wiwynn", "region": "TW", "sector": "Semis", "currency": "TWD"},
+    # KR (15)
+    {"ticker": "005930.KS", "name": "Samsung Electronics", "region": "KR", "sector": "Semis", "currency": "KRW"},
+    {"ticker": "000660.KS", "name": "SK Hynix", "region": "KR", "sector": "Semis", "currency": "KRW"},
+    {"ticker": "373220.KS", "name": "LG Energy Solution", "region": "KR", "sector": "PowerGrid", "currency": "KRW"},
+    {"ticker": "207940.KS", "name": "Samsung Biologics", "region": "KR", "sector": "Healthcare", "currency": "KRW"},
+    {"ticker": "005380.KS", "name": "Hyundai Motor", "region": "KR", "sector": "Industrials", "currency": "KRW"},
+    {"ticker": "000270.KS", "name": "Kia Corp", "region": "KR", "sector": "Industrials", "currency": "KRW"},
+    {"ticker": "068270.KS", "name": "Celltrion", "region": "KR", "sector": "Healthcare", "currency": "KRW"},
+    {"ticker": "035420.KS", "name": "NAVER", "region": "KR", "sector": "FinTech", "currency": "KRW"},
+    {"ticker": "035720.KS", "name": "Kakao", "region": "KR", "sector": "Consumer", "currency": "KRW"},
+    {"ticker": "005490.KS", "name": "POSCO Holdings", "region": "KR", "sector": "Materials", "currency": "KRW"},
+    {"ticker": "105560.KS", "name": "KB Financial", "region": "KR", "sector": "FinTech", "currency": "KRW"},
+    {"ticker": "055550.KS", "name": "Shinhan Financial", "region": "KR", "sector": "FinTech", "currency": "KRW"},
+    {"ticker": "012330.KS", "name": "Hyundai Mobis", "region": "KR", "sector": "Industrials", "currency": "KRW"},
+    {"ticker": "066570.KS", "name": "LG Electronics", "region": "KR", "sector": "Consumer", "currency": "KRW"},
+    {"ticker": "051910.KS", "name": "LG Chem", "region": "KR", "sector": "Materials", "currency": "KRW"},
+    # EU core guarantee
+    {"ticker": "ASML.AS", "name": "ASML Holding", "region": "EU", "sector": "Semis", "currency": "EUR"},
+    {"ticker": "NOVO-B.CO", "name": "Novo Nordisk", "region": "EU", "sector": "Healthcare", "currency": "DKK"},
+    {"ticker": "RACE.MI", "name": "Ferrari", "region": "EU", "sector": "Consumer", "currency": "EUR"},
+    {"ticker": "ENEL.MI", "name": "Enel", "region": "EU", "sector": "PowerGrid", "currency": "EUR"},
+    {"ticker": "SAN.MC", "name": "Banco Santander", "region": "EU", "sector": "FinTech", "currency": "EUR"},
+    {"ticker": "IBE.MC", "name": "Iberdrola", "region": "EU", "sector": "PowerGrid", "currency": "EUR"},
+    {"ticker": "ATCO-A.ST", "name": "Atlas Copco", "region": "EU", "sector": "Industrials", "currency": "SEK"},
+]
 
 
 def clamp(v: float, lo: float = -1.0, hi: float = 1.0) -> float:
@@ -58,53 +95,169 @@ def safe_float(v) -> Optional[float]:
         return None
 
 
-def fetch_fx_rates() -> Dict[str, float]:
-    """Frankfurter v2 から実為替レート(対JPY)を取得"""
-    rates = {"JPY": 1.0}
-    try:
-        r = requests.get(FRANKFURTER_V2, headers={"User-Agent": USER_AGENT}, timeout=15)
-        r.raise_for_status()
-        for row in r.json():
-            q = str(row.get("quote", "")).upper()
-            rate = safe_float(row.get("rate"))
-            if q and rate and rate > 0:
-                rates[q] = round(1.0 / rate, 4)
-        print(f"[FX] Frankfurter v2 から {len(rates)} 通貨の実為替を取得しました。")
-    except Exception as e:
-        print(f"[FX] 警告: 為替API取得に失敗しました ({e})。HTML側で別途取得してください。")
-    return rates
+def fetch_html_tables(url: str) -> List[pd.DataFrame]:
+    r = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=25)
+    r.raise_for_status()
+    return pd.read_html(r.text)
 
 
-def fetch_sp500_tickers() -> List[Dict[str, str]]:
-    """Wikipedia の S&P500 構成銘柄テーブルから実在ティッカー一覧を取得"""
+def scrape_wiki_index(
+    label: str,
+    url: str,
+    ticker_cols: List[str],
+    name_cols: List[str],
+    sector_cols: List[str],
+    region: str,
+    currency: str,
+    normalize_fn: Callable[[str], str],
+) -> List[Dict[str, str]]:
     try:
-        r = requests.get(SP500_WIKI_URL, headers={"User-Agent": USER_AGENT}, timeout=20)
-        r.raise_for_status()
-        tables = pd.read_html(r.text)
-        df = tables[0]
-        rows = []
-        for _, row in df.iterrows():
-            sym = str(row.get("Symbol", "")).strip().replace(".", "-")
+        tables = fetch_html_tables(url)
+        target_df = None
+        t_col = None
+        for df in tables:
+            cols_lower = {str(c).strip().lower(): c for c in df.columns}
+            for cand in ticker_cols:
+                if cand.lower() in cols_lower and len(df) >= 15:
+                    target_df = df
+                    t_col = cols_lower[cand.lower()]
+                    break
+            if target_df is not None:
+                break
+        if target_df is None or t_col is None:
+            print(f"[{label}] 対象テーブルなし")
+            return []
+
+        cols_lower = {str(c).strip().lower(): c for c in target_df.columns}
+        n_col = next((cols_lower[c.lower()] for c in name_cols if c.lower() in cols_lower), None)
+        s_col = next((cols_lower[c.lower()] for c in sector_cols if c.lower() in cols_lower), None)
+
+        rows: List[Dict[str, str]] = []
+        for _, row in target_df.iterrows():
+            raw = str(row.get(t_col, "")).strip()
+            if not raw or raw.lower() == "nan":
+                continue
+            sym = normalize_fn(raw)
             if not sym:
                 continue
+            name = str(row.get(n_col, sym)).strip() if n_col is not None else sym
+            sec = str(row.get(s_col, "Unknown")).strip() if s_col is not None else "Unknown"
             rows.append({
                 "ticker": sym,
-                "name": str(row.get("Security", sym)).strip(),
-                "region": "US",
-                "sector": str(row.get("GICS Sector", "Unknown")).strip(),
-                "currency": "USD",
+                "name": sym if name.lower() == "nan" else name,
+                "region": region,
+                "sector": "Unknown" if sec.lower() == "nan" else sec,
+                "currency": currency,
             })
-        print(f"[US] S&P500 実在 {len(rows)} 銘柄リストを取得しました。")
+        print(f"[{label}] 実在 {len(rows)} 銘柄取得")
         return rows
     except Exception as e:
-        print(f"[US] S&P500 一覧取得失敗: {e}")
+        print(f"[{label}] スキップ ({e})")
         return []
 
 
-def fetch_jpx_tickers(max_jp: int = 1000, prime_only: bool = False) -> List[Dict[str, str]]:
-    """JPX公式サイトの東証上場銘柄一覧 Excel から実在ティッカー一覧を取得"""
+def norm_with_suffix(suffix: str) -> Callable[[str], str]:
+    def _fn(s: str) -> str:
+        s = re.sub(r"\s*\[.*?\]\s*", "", s).strip().upper()
+        if ":" in s:
+            s = s.split(":")[-1].strip()
+        s = s.replace(" ", "")
+        if not s:
+            return ""
+        if suffix == ".L":
+            s = s.rstrip(".")
+        if suffix in (".TO", ".SA"):
+            s = s.replace(".", "-")
+        return s if s.endswith(suffix) else f"{s}{suffix}"
+    return _fn
+
+
+def norm_hk(s: str) -> str:
+    m = re.search(r"(\d{1,5})", s)
+    if not m:
+        return ""
+    return f"{(m.group(1).lstrip('0') or '0').zfill(4)}.HK"
+
+
+def norm_asx(s: str) -> str:
+    s = re.sub(r"\s*\[.*?\]\s*", "", s).strip().upper()
+    if ":" in s:
+        s = s.split(":")[-1].strip()
+    m = re.fullmatch(r"([A-Z0-9]{2,5})", s)
+    return f"{m.group(1)}.AX" if m else ""
+
+
+def fetch_nasdaq_listed() -> List[Dict[str, str]]:
+    """Nasdaq Trader公式 nasdaqlisted.txt から全普通株を取得（ETF/テスト/ワラント除外）"""
     try:
-        import re
+        r = requests.get(NASDAQ_LISTED_URL, headers={"User-Agent": USER_AGENT}, timeout=25)
+        r.raise_for_status()
+        lines = r.text.splitlines()
+        rows: List[Dict[str, str]] = []
+        for line in lines[1:]:
+            if line.startswith("File Creation Time"):
+                break
+            parts = line.split("|")
+            if len(parts) < 8:
+                continue
+            sym, sec_name, _, test_issue, _, _, etf = (
+                parts[0].strip(), parts[1].strip(), parts[2], parts[3].strip(), parts[4], parts[5], parts[6].strip()
+            )
+            if test_issue == "Y" or etf == "Y":
+                continue
+            if not re.fullmatch(r"[A-Z]{1,5}", sym):
+                continue
+            rows.append({
+                "ticker": sym,
+                "name": sec_name.split(" - ")[0][:60].strip() or sym,
+                "region": "US",
+                "sector": "NASDAQ",
+                "currency": "USD",
+            })
+        print(f"[US:NASDAQ] 公式一覧から実在 {len(rows)} 銘柄取得")
+        return rows
+    except Exception as e:
+        print(f"[US:NASDAQ] 取得失敗 ({e})")
+        return []
+
+
+def fetch_other_listed() -> List[Dict[str, str]]:
+    """Nasdaq Trader公式 otherlisted.txt からNYSE/AMEX全普通株を取得（ETF/テスト除外）"""
+    try:
+        r = requests.get(OTHER_LISTED_URL, headers={"User-Agent": USER_AGENT}, timeout=25)
+        r.raise_for_status()
+        lines = r.text.splitlines()
+        rows: List[Dict[str, str]] = []
+        for line in lines[1:]:
+            if line.startswith("File Creation Time"):
+                break
+            parts = line.split("|")
+            if len(parts) < 8:
+                continue
+            sym, sec_name, exch, _, etf, _, test_issue = (
+                parts[0].strip(), parts[1].strip(), parts[2].strip(), parts[3], parts[4].strip(), parts[5], parts[6].strip()
+            )
+            if test_issue == "Y" or etf == "Y":
+                continue
+            if not re.fullmatch(r"[A-Z]{1,5}(\.[A-Z])?", sym):
+                continue
+            yf_sym = sym.replace(".", "-")
+            rows.append({
+                "ticker": yf_sym,
+                "name": sec_name.split(" - ")[0][:60].strip() or yf_sym,
+                "region": "US",
+                "sector": "NYSE" if exch == "N" else "AMEX" if exch == "A" else "US_OTHER",
+                "currency": "USD",
+            })
+        print(f"[US:OTHER] 公式一覧から実在 {len(rows)} 銘柄取得")
+        return rows
+    except Exception as e:
+        print(f"[US:OTHER] 取得失敗 ({e})")
+        return []
+
+
+def fetch_jpx_tickers(max_jp: int = 5000) -> List[Dict[str, str]]:
+    try:
         page = requests.get(JPX_LIST_PAGE, headers={"User-Agent": USER_AGENT}, timeout=20)
         page.raise_for_status()
         m = re.search(r'href="([^"]*data_j\.xls[^"]*)"', page.text)
@@ -128,8 +281,6 @@ def fetch_jpx_tickers(max_jp: int = 1000, prime_only: bool = False) -> List[Dict
             market = str(r.get("市場・商品区分", ""))
             if "内国株式" not in market:
                 continue
-            if prime_only and "プライム" not in market:
-                continue
             code = str(r.get("コード", "")).strip()
             if not code:
                 continue
@@ -144,35 +295,136 @@ def fetch_jpx_tickers(max_jp: int = 1000, prime_only: bool = False) -> List[Dict
             })
             if len(rows) >= max_jp:
                 break
-        print(f"[JP] JPX公式リストから実在 {len(rows)} 銘柄を取得しました。")
+        print(f"[JP:JPX] 公式リストから実在 {len(rows)} 銘柄取得")
         return rows
     except Exception as e:
-        print(f"[JP] JPX一覧取得失敗: {e}")
+        print(f"[JP:JPX] 一覧取得失敗 ({e})")
         return []
 
 
-def load_custom_csv(path: str) -> List[Dict[str, str]]:
-    df = pd.read_csv(path)
-    col = df.columns[0]
-    rows = []
-    for _, r in df.iterrows():
-        t = str(r[col]).strip()
-        if not t or t.lower() == "nan":
-            continue
-        region = "JP" if t.endswith(".T") else str(r.get("region", "US")).strip().upper()
-        cur = "JPY" if t.endswith(".T") else str(r.get("currency", "USD")).strip().upper()
-        rows.append({
-            "ticker": t,
-            "name": str(r.get("name", t)).strip(),
-            "region": region,
-            "sector": str(r.get("sector", "Unknown")).strip(),
-            "currency": cur,
-        })
-    return rows
+
+CHINA_CORE_EXTRA: List[Dict[str, str]] = [
+    {"ticker": "600519.SS", "name": "Kweichow Moutai", "region": "CN", "sector": "Consumer", "currency": "CNY"},
+    {"ticker": "300750.SZ", "name": "CATL", "region": "CN", "sector": "PowerGrid", "currency": "CNY"},
+    {"ticker": "002594.SZ", "name": "BYD A-Share", "region": "CN", "sector": "Industrials", "currency": "CNY"},
+    {"ticker": "601398.SS", "name": "ICBC", "region": "CN", "sector": "FinTech", "currency": "CNY"},
+    {"ticker": "601318.SS", "name": "Ping An Insurance", "region": "CN", "sector": "FinTech", "currency": "CNY"},
+    {"ticker": "600036.SS", "name": "China Merchants Bank", "region": "CN", "sector": "FinTech", "currency": "CNY"},
+    {"ticker": "601939.SS", "name": "China Construction Bank", "region": "CN", "sector": "FinTech", "currency": "CNY"},
+    {"ticker": "601288.SS", "name": "Agricultural Bank of China", "region": "CN", "sector": "FinTech", "currency": "CNY"},
+    {"ticker": "601988.SS", "name": "Bank of China", "region": "CN", "sector": "FinTech", "currency": "CNY"},
+    {"ticker": "601857.SS", "name": "PetroChina", "region": "CN", "sector": "Energy", "currency": "CNY"},
+    {"ticker": "600900.SS", "name": "China Yangtze Power", "region": "CN", "sector": "PowerGrid", "currency": "CNY"},
+    {"ticker": "600276.SS", "name": "Jiangsu Hengrui Pharma", "region": "CN", "sector": "Healthcare", "currency": "CNY"},
+    {"ticker": "000333.SZ", "name": "Midea Group", "region": "CN", "sector": "Consumer", "currency": "CNY"},
+    {"ticker": "000858.SZ", "name": "Wuliangye Yibin", "region": "CN", "sector": "Consumer", "currency": "CNY"},
+    {"ticker": "688981.SS", "name": "SMIC A-Share", "region": "CN", "sector": "Semis", "currency": "CNY"},
+    {"ticker": "601012.SS", "name": "LONGi Green Energy", "region": "CN", "sector": "PowerGrid", "currency": "CNY"},
+    {"ticker": "600028.SS", "name": "Sinopec", "region": "CN", "sector": "Energy", "currency": "CNY"},
+    {"ticker": "601088.SS", "name": "China Shenhua Energy", "region": "CN", "sector": "Energy", "currency": "CNY"},
+    {"ticker": "601899.SS", "name": "Zijin Mining", "region": "CN", "sector": "Materials", "currency": "CNY"},
+    {"ticker": "002415.SZ", "name": "Hikvision", "region": "CN", "sector": "Industrials", "currency": "CNY"},
+    {"ticker": "000651.SZ", "name": "Gree Electric", "region": "CN", "sector": "Consumer", "currency": "CNY"},
+    {"ticker": "600887.SS", "name": "Yili Industrial", "region": "CN", "sector": "Consumer", "currency": "CNY"},
+    {"ticker": "603259.SS", "name": "WuXi AppTec", "region": "CN", "sector": "Healthcare", "currency": "CNY"},
+    {"ticker": "601166.SS", "name": "Industrial Bank", "region": "CN", "sector": "FinTech", "currency": "CNY"},
+    {"ticker": "600309.SS", "name": "Wanhua Chemical", "region": "CN", "sector": "Materials", "currency": "CNY"},
+]
+
+
+def norm_cn_ashare(s: str) -> str:
+    m = re.search(r"(\d{6})", s)
+    if not m:
+        return ""
+    code = m.group(1)
+    if code.startswith(("6", "9")):
+        return f"{code}.SS"
+    if code.startswith(("0", "3", "2")):
+        return f"{code}.SZ"
+    return ""
+
+
+def fetch_china_indices() -> List[Dict[str, str]]:
+    out: List[Dict[str, str]] = []
+    # Mainland China A-shares: CSI 300 & SSE 50
+    out.extend(scrape_wiki_index("CN:CSI300", "https://en.wikipedia.org/wiki/CSI_300_Index",
+        ["Ticker", "Symbol", "Code"], ["Company", "Name", "Security"], ["Sector", "Industry", "GICS Sector"],
+        "CN", "CNY", norm_cn_ashare))
+    out.extend(scrape_wiki_index("CN:SSE50", "https://en.wikipedia.org/wiki/SSE_50_Index",
+        ["Ticker", "Symbol", "Code"], ["Company", "Name"], ["Sector", "Industry"],
+        "CN", "CNY", norm_cn_ashare))
+    # Hong Kong China/Tech: Hang Seng, HSCEI, Hang Seng Tech
+    out.extend(scrape_wiki_index("HK:HSI", "https://en.wikipedia.org/wiki/Hang_Seng_Index",
+        ["Ticker", "Code"], ["Name", "Company"], ["Industry", "Sector"],
+        "HK", "HKD", norm_hk))
+    out.extend(scrape_wiki_index("HK:HSCEI", "https://en.wikipedia.org/wiki/Hang_Seng_China_Enterprises_Index",
+        ["Ticker", "Code"], ["Name", "Company"], ["Industry", "Sector"],
+        "HK", "HKD", norm_hk))
+    out.extend(scrape_wiki_index("HK:HSTECH", "https://en.wikipedia.org/wiki/Hang_Seng_Tech_Index",
+        ["Ticker", "Code"], ["Name", "Company"], ["Industry", "Sector"],
+        "HK", "HKD", norm_hk))
+    out.extend(CHINA_CORE_EXTRA)
+    return out
+
+
+def fetch_global_indices() -> List[Dict[str, str]]:
+    out: List[Dict[str, str]] = []
+    # Europe
+    out.extend(scrape_wiki_index("EU:FTSE100", "https://en.wikipedia.org/wiki/FTSE_100_Index",
+        ["Ticker", "EPIC"], ["Company"], ["FTSE industry classification benchmark sector", "Sector"], "EU", "GBP", norm_with_suffix(".L")))
+    out.extend(scrape_wiki_index("EU:FTSE250", "https://en.wikipedia.org/wiki/FTSE_250_Index",
+        ["Ticker", "EPIC"], ["Company"], ["Sector"], "EU", "GBP", norm_with_suffix(".L")))
+    out.extend(scrape_wiki_index("EU:DAX40", "https://en.wikipedia.org/wiki/DAX",
+        ["Ticker"], ["Company", "Name"], ["Prime Standard sector", "Sector"], "EU", "EUR", norm_with_suffix(".DE")))
+    out.extend(scrape_wiki_index("EU:MDAX", "https://en.wikipedia.org/wiki/MDAX",
+        ["Ticker symbol", "Ticker"], ["Name", "Company"], ["Industry", "Sector"], "EU", "EUR", norm_with_suffix(".DE")))
+    out.extend(scrape_wiki_index("EU:CAC40", "https://en.wikipedia.org/wiki/CAC_40",
+        ["Ticker"], ["Company"], ["Sector"], "EU", "EUR", norm_with_suffix(".PA")))
+    out.extend(scrape_wiki_index("EU:IBEX35", "https://en.wikipedia.org/wiki/IBEX_35",
+        ["Ticker"], ["Company", "Name"], ["Sector"], "EU", "EUR", norm_with_suffix(".MC")))
+    out.extend(scrape_wiki_index("EU:FTSEMIB", "https://en.wikipedia.org/wiki/FTSE_MIB",
+        ["Ticker"], ["Company", "Name"], ["Sector"], "EU", "EUR", norm_with_suffix(".MI")))
+    out.extend(scrape_wiki_index("EU:AEX25", "https://en.wikipedia.org/wiki/AEX_index",
+        ["Ticker symbol", "Ticker"], ["Company"], ["Sector"], "EU", "EUR", norm_with_suffix(".AS")))
+    out.extend(scrape_wiki_index("EU:SMI20", "https://en.wikipedia.org/wiki/Swiss_Market_Index",
+        ["Ticker"], ["Name", "Company"], ["Industry", "Sector"], "EU", "CHF", norm_with_suffix(".SW")))
+    out.extend(scrape_wiki_index("EU:OMX30", "https://en.wikipedia.org/wiki/OMX_Stockholm_30",
+        ["Ticker symbol", "Ticker"], ["Company"], ["Industry", "Sector"], "EU", "SEK", norm_with_suffix(".ST")))
+    # Asia-Pacific
+    out.extend(scrape_wiki_index("IN:NIFTY50", "https://en.wikipedia.org/wiki/NIFTY_50",
+        ["Symbol"], ["Company name", "Company"], ["Sector"], "IN", "INR", norm_with_suffix(".NS")))
+    out.extend(scrape_wiki_index("IN:NIFTYNEXT50", "https://en.wikipedia.org/wiki/NIFTY_Next_50",
+        ["Symbol"], ["Company name", "Company"], ["Sector"], "IN", "INR", norm_with_suffix(".NS")))
+    out.extend(scrape_wiki_index("ASIA:ASX200", "https://en.wikipedia.org/wiki/S%26P/ASX_200",
+        ["Code", "Ticker"], ["Company"], ["Sector"], "ASIA", "AUD", norm_asx))
+    out.extend(scrape_wiki_index("ASIA:STI", "https://en.wikipedia.org/wiki/Straits_Times_Index",
+        ["Stock symbol", "Ticker", "Symbol"], ["Company"], ["Sector"], "ASIA", "SGD", norm_with_suffix(".SI")))
+    # Americas (Canada & Brazil)
+    out.extend(scrape_wiki_index("CA:TSX60", "https://en.wikipedia.org/wiki/S%26P/TSX_60",
+        ["Symbol"], ["Company"], ["Sector"], "CA", "CAD", norm_with_suffix(".TO")))
+    out.extend(scrape_wiki_index("BR:IBOV", "https://en.wikipedia.org/wiki/List_of_companies_in_the_Ibovespa",
+        ["Ticker", "Symbol", "Code"], ["Company", "Name"], ["Sector", "Industry"], "BR", "BRL", norm_with_suffix(".SA")))
+    out.extend(GLOBAL_CORE_EXTRA)
+    return out
+
+
+def fetch_fx_rates() -> Dict[str, float]:
+    rates = {"JPY": 1.0}
+    try:
+        r = requests.get(FRANKFURTER_V2, headers={"User-Agent": USER_AGENT}, timeout=15)
+        r.raise_for_status()
+        for row in r.json():
+            q = str(row.get("quote", "")).upper()
+            rate = safe_float(row.get("rate"))
+            if q and rate and rate > 0:
+                rates[q] = round(1.0 / rate, 4)
+        print(f"[FX] Frankfurter v2 から {len(rates)} 通貨の実為替取得")
+    except Exception as e:
+        print(f"[FX] 為替API取得失敗 ({e})")
+    return rates
 
 
 def compute_real_indicators(df: pd.DataFrame) -> Optional[Dict[str, float]]:
-    """実測OHLCV日足 DataFrame から指標を計算（不足時はNone）"""
     if df is None or df.empty:
         return None
     df = df.dropna(subset=["Close"])
@@ -186,22 +438,15 @@ def compute_real_indicators(df: pd.DataFrame) -> Optional[Dict[str, float]]:
     if latest_close is None or latest_close <= 0:
         return None
 
-    out: Dict[str, float] = {"price": round(latest_close, 4)}
-    out["asOf"] = str(df.index[-1])[:10]
+    out: Dict[str, float] = {"price": round(latest_close, 4), "asOf": str(df.index[-1])[:10]}
 
-    # 1. Real ATR(14) %
     if len(df) >= 15:
         prev_c = close.shift(1)
-        tr = pd.concat([
-            (high - low),
-            (high - prev_c).abs(),
-            (low - prev_c).abs(),
-        ], axis=1).max(axis=1)
+        tr = pd.concat([(high - low), (high - prev_c).abs(), (low - prev_c).abs()], axis=1).max(axis=1)
         atr14 = safe_float(tr.rolling(14).mean().iloc[-1])
         if atr14 is not None and atr14 >= 0:
             out["atrPct"] = round((atr14 / latest_close) * 100.0, 2)
 
-    # 2. Real 60-day Z-score & StatArb factor
     if len(close) >= 60:
         w60 = close.iloc[-60:]
         std60 = safe_float(w60.std(ddof=0))
@@ -211,7 +456,6 @@ def compute_real_indicators(df: pd.DataFrame) -> Optional[Dict[str, float]]:
             out["zScore"] = round(z, 2)
             out["statArb"] = round(clamp(-z / 2.2), 3)
 
-    # 3. Real 5% Historical CVaR (tail loss magnitude %)
     rets = close.pct_change().dropna()
     if len(rets) >= 40:
         q5 = float(np.quantile(rets.values, 0.05))
@@ -221,7 +465,6 @@ def compute_real_indicators(df: pd.DataFrame) -> Optional[Dict[str, float]]:
             out["cvar5"] = round(cvar5_pct, 2)
             out["cvarGuard"] = round(clamp(1.0 - cvar5_pct / 9.0), 3)
 
-    # 4. Real 3M (63 trading days) realized return -> actual3m (for genuine OOS backtest)
     if len(close) >= 64:
         c63 = safe_float(close.iloc[-64])
         if c63 and c63 > 0:
@@ -229,7 +472,6 @@ def compute_real_indicators(df: pd.DataFrame) -> Optional[Dict[str, float]]:
             out["actual3m"] = round(ret3m, 2)
             out["momentum"] = round(clamp(ret3m / 25.0), 3)
 
-    # 5. Real RSI(14) -> antiAlgo mean-reversion signal
     if len(rets) >= 15:
         gain = rets.clip(lower=0).rolling(14).mean().iloc[-1]
         loss = (-rets.clip(upper=0)).rolling(14).mean().iloc[-1]
@@ -238,7 +480,6 @@ def compute_real_indicators(df: pd.DataFrame) -> Optional[Dict[str, float]]:
             rsi = 100.0 - (100.0 / (1.0 + rs))
             out["antiAlgo"] = round(clamp((50.0 - rsi) / 30.0), 3)
 
-    # 6. Real Bollinger Band Width compression -> volSqueeze factor
     if len(close) >= 60:
         ma20 = close.rolling(20).mean()
         sd20 = close.rolling(20).std(ddof=0)
@@ -246,19 +487,18 @@ def compute_real_indicators(df: pd.DataFrame) -> Optional[Dict[str, float]]:
         cur_bbw = safe_float(bbw.iloc[-1])
         med_bbw = safe_float(bbw.iloc[-60:].median())
         if cur_bbw is not None and med_bbw is not None and med_bbw > 0:
-            ratio = cur_bbw / med_bbw
-            out["volSqueeze"] = round(clamp((1.0 - ratio) * 1.5), 3)
+            out["volSqueeze"] = round(clamp((1.0 - (cur_bbw / med_bbw)) * 1.5), 3)
 
     return out
 
 
-def fetch_batch(meta_list: List[Dict[str, str]], batch_size: int = 100, pause_sec: float = 0.8) -> List[Dict]:
+def fetch_batch(meta_list: List[Dict[str, str]], batch_size: int = 150, pause_sec: float = 0.35) -> List[Dict]:
     results: List[Dict] = []
     total = len(meta_list)
     for start in range(0, total, batch_size):
         chunk = meta_list[start : start + batch_size]
         tickers = [c["ticker"] for c in chunk]
-        print(f"[DL] {start + 1}〜{min(start + batch_size, total)} / {total} 銘柄を取得中...")
+        print(f"[DL] {start + 1}〜{min(start + batch_size, total)} / {total} 銘柄取得中...")
         try:
             data = yf.download(
                 tickers=tickers,
@@ -270,7 +510,7 @@ def fetch_batch(meta_list: List[Dict[str, str]], batch_size: int = 100, pause_se
                 progress=False,
             )
         except Exception as e:
-            print(f"[DL] バッチ取得エラー: {e}")
+            print(f"[DL] バッチエラー: {e}")
             continue
 
         for meta in chunk:
@@ -296,46 +536,77 @@ def fetch_batch(meta_list: List[Dict[str, str]], batch_size: int = 100, pause_se
     return results
 
 
+def dedupe(meta: List[Dict[str, str]]) -> List[Dict[str, str]]:
+    seen = set()
+    out = []
+    for m in meta:
+        k = str(m.get("ticker", "")).upper()
+        if k and k not in seen:
+            seen.add(k)
+            out.append(m)
+    return out
+
+
+def merge_shards(merge_dir: str, out_file: str) -> None:
+    p = pathlib.Path(merge_dir)
+    merged: List[Dict] = []
+    seen = set()
+    for f in sorted(p.rglob("shard_*.json")):
+        try:
+            arr = json.loads(f.read_text(encoding="utf-8"))
+            print(f"[MERGE] {f.name}: {len(arr)} 銘柄")
+            for rec in arr:
+                k = str(rec.get("ticker", "")).upper()
+                if k and k not in seen:
+                    seen.add(k)
+                    merged.append(rec)
+        except Exception as e:
+            print(f"[MERGE] 読み込みスキップ {f}: {e}")
+    out_path = pathlib.Path(out_file)
+    out_path.write_text(json.dumps(merged, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    size_mb = round(out_path.stat().st_size / (1024 * 1024), 2)
+    print(f"[MERGE] 完了: 合計 {len(merged)} 実在銘柄を {out_path} に出力 ({size_mb} MB)")
+
+
 def main() -> None:
-    ap = argparse.ArgumentParser(description="QuantScope Pro 大規模実データ一括取得ツール")
-    ap.add_argument("--preset", choices=["sp500", "jpx", "all"], default="sp500", help="取得対象プリセット")
-    ap.add_argument("--max-jp", type=int, default=1000, help="日本株の最大取得数（全銘柄なら 4500）")
-    ap.add_argument("--prime-only", action="store_true", help="日本株を東証プライム市場に絞る")
-    ap.add_argument("--tickers-csv", type=str, default="", help="自前ティッカーCSVのパス")
-    ap.add_argument("--batch-size", type=int, default=100, help="1バッチあたりの銘柄数")
-    ap.add_argument("--out", type=str, default="quantscope_real_universe.json", help="出力JSONファイル名")
+    ap = argparse.ArgumentParser(description="QuantScope Pro 10,000+実在銘柄 並列取得ツール")
+    ap.add_argument("--shard", choices=["jp", "us_nasdaq", "us_other", "cn", "global", "all"], default="all")
+    ap.add_argument("--merge-dir", type=str, default="", help="シャードJSONを統合するディレクトリ")
+    ap.add_argument("--batch-size", type=int, default=150)
+    ap.add_argument("--out", type=str, default="quantscope_real_universe.json")
     args = ap.parse_args()
 
-    meta: List[Dict[str, str]] = []
-    if args.tickers_csv:
-        meta = load_custom_csv(args.tickers_csv)
-    else:
-        if args.preset in ("sp500", "all"):
-            meta.extend(fetch_sp500_tickers())
-        if args.preset in ("jpx", "all"):
-            meta.extend(fetch_jpx_tickers(max_jp=args.max_jp, prime_only=args.prime_only))
+    if args.merge_dir:
+        merge_shards(args.merge_dir, args.out)
+        return
 
-    if not meta:
+    meta: List[Dict[str, str]] = []
+    if args.shard in ("jp", "all"):
+        meta.extend(fetch_jpx_tickers(5000))
+    if args.shard in ("us_nasdaq", "all"):
+        meta.extend(fetch_nasdaq_listed())
+    if args.shard in ("us_other", "all"):
+        meta.extend(fetch_other_listed())
+    if args.shard in ("cn", "all"):
+        meta.extend(fetch_china_indices())
+    if args.shard in ("global", "all"):
+        meta.extend(fetch_global_indices())
+
+    uniq = dedupe(meta)
+    if not uniq:
         print("取得対象のティッカーがありませんでした。", file=sys.stderr)
         sys.exit(1)
 
-    # Deduplicate by ticker
-    seen = set()
-    uniq_meta = []
-    for m in meta:
-        k = m["ticker"].upper()
-        if k not in seen:
-            seen.add(k)
-            uniq_meta.append(m)
-
+    print(f"[TOTAL:{args.shard}] 重複除去後: 実在 {len(uniq)} 銘柄を取得開始")
     t0 = time.time()
     _ = fetch_fx_rates()
-    results = fetch_batch(uniq_meta, batch_size=max(10, args.batch_size))
+    results = fetch_batch(uniq, batch_size=max(20, args.batch_size))
+
     out_path = pathlib.Path(args.out)
-    out_path.write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
+    out_path.write_text(json.dumps(results, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
     elapsed = round(time.time() - t0, 1)
-    print(f"\n完了: 実データ {len(results)} / {len(uniq_meta)} 銘柄を {out_path} に出力しました ({elapsed}秒)。")
-    print("QuantScope Pro v27.2 のタブ6「CSV/JSON一括インポート」でこのJSONを読み込んでください。")
+    size_mb = round(out_path.stat().st_size / (1024 * 1024), 2)
+    print(f"\n完了[{args.shard}]: 実データ {len(results)} / {len(uniq)} 銘柄を {out_path} に出力 ({size_mb} MB, {elapsed}秒)")
 
 
 if __name__ == "__main__":
