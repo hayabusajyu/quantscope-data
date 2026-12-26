@@ -2,7 +2,7 @@ name: Update QuantScope Real Stock Data
 
 on:
   schedule:
-    # 毎週 月〜金 日本時間 07:15 (UTC 22:15 日〜木) に自動実行
+    # 毎週 月〜金 日本時間 07:15 (UTC 22:15 日〜木) に5並列で自動実行
     - cron: '15 22 * * 0-4'
   workflow_dispatch:
 
@@ -10,9 +10,13 @@ permissions:
   contents: write
 
 jobs:
-  fetch-and-commit:
+  fetch-shard:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [jp, us_nasdaq, us_other, cn, global]
 
     steps:
       - name: Checkout repository
@@ -28,9 +32,43 @@ jobs:
           pip install --upgrade pip
           pip install yfinance pandas numpy requests openpyxl lxml
 
-      - name: Fetch max real global stock universe (~6,000+ stocks)
+      - name: Fetch shard (${{ matrix.shard }})
         run: |
-          python fetch_quantscope_real.py --preset max --max-jp 5000 --batch-size 150 --out quantscope_real_universe.json
+          python fetch_quantscope_real.py --shard ${{ matrix.shard }} --batch-size 150 --out shard_${{ matrix.shard }}.json
+
+      - name: Upload shard artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: shard-${{ matrix.shard }}
+          path: shard_${{ matrix.shard }}.json
+          if-no-files-found: warn
+
+  merge-and-commit:
+    needs: fetch-shard
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install yfinance pandas numpy requests openpyxl lxml
+
+      - name: Download all shards
+        uses: actions/download-artifact@v4
+        with:
+          path: shards
+
+      - name: Merge shards into quantscope_real_universe.json
+        run: |
+          python fetch_quantscope_real.py --merge-dir shards --out quantscope_real_universe.json
 
       - name: Commit and push updated JSON
         run: |
@@ -40,6 +78,6 @@ jobs:
           if git diff --staged --quiet; then
             echo "変更なし（コミットをスキップ）"
           else
-            git commit -m "chore: auto-update quantscope_real_universe.json ($(date -u +'%Y-%m-%d %H:%M UTC'))"
+            git commit -m "chore: auto-update 10k+ quantscope_real_universe.json ($(date -u +'%Y-%m-%d %H:%M UTC'))"
             git push
           fi
