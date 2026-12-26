@@ -1,0 +1,45 @@
+name: Update QuantScope Real Stock Data
+
+on:
+  schedule:
+    # 毎週 月〜金 日本時間 07:15 (UTC 22:15 日〜木) に自動実行
+    - cron: '15 22 * * 0-4'
+  workflow_dispatch: # GitHub画面から手動で「Run workflow」も実行可能
+
+permissions:
+  contents: write
+
+jobs:
+  fetch-and-commit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install yfinance pandas numpy requests openpyxl lxml
+
+      - name: Fetch real stock data (S&P500 + JPX)
+        run: |
+          python fetch_quantscope_real.py --preset all --max-jp 4500 --out quantscope_real_universe.json
+
+      - name: Commit and push updated JSON
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add quantscope_real_universe.json
+          if git diff --staged --quiet; then
+            echo "変更なし（コミットをスキップ）"
+          else
+            git commit -m "chore: auto-update quantscope_real_universe.json ($(date -u +'%Y-%m-%d %H:%M UTC'))"
+            git push
+          fi
