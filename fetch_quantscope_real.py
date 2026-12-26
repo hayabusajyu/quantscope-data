@@ -424,7 +424,7 @@ def fetch_fx_rates() -> Dict[str, float]:
     return rates
 
 
-def compute_real_indicators(df: pd.DataFrame) -> Optional[Dict[str, float]]:
+def compute_real_indicators(df: pd.DataFrame, fx_to_jpy: Optional[float] = None) -> Optional[Dict[str, float]]:
     if df is None or df.empty:
         return None
     df = df.dropna(subset=["Close"])
@@ -489,10 +489,57 @@ def compute_real_indicators(df: pd.DataFrame) -> Optional[Dict[str, float]]:
         if cur_bbw is not None and med_bbw is not None and med_bbw > 0:
             out["volSqueeze"] = round(clamp((1.0 - (cur_bbw / med_bbw)) * 1.5), 3)
 
+    # 6. sortino: 下方偏差ベースのリターン効率 (60〜120営業日)
+    if len(rets) >= 40:
+        r_win = rets.iloc[-120:].values
+        mean_r = float(np.mean(r_win)) * 252.0
+        down = np.minimum(r_win, 0.0)
+        down_dev = float(np.sqrt(np.mean(down * down))) * math.sqrt(252.0)
+        if math.isfinite(mean_r):
+            if down_dev > 1e-6:
+                sortino_raw = mean_r / down_dev
+                out["sortino"] = round(clamp(sortino_raw / 2.5), 3)
+            elif mean_r > 0:
+                out["sortino"] = 1.0
+
+    # 7. mtf: マルチタイムフレーム整合性 (終値 / MA20 / MA60 / MA120)
+    if len(close) >= 120:
+        ma20_v = safe_float(close.rolling(20).mean().iloc[-1])
+        ma60_v = safe_float(close.rolling(60).mean().iloc[-1])
+        ma120_v = safe_float(close.rolling(120).mean().iloc[-1])
+        if ma20_v and ma60_v and ma120_v and ma20_v > 0 and ma60_v > 0 and ma120_v > 0:
+            pts = 0.0
+            pts += 1.0 if latest_close > ma20_v else -1.0
+            pts += 1.0 if ma20_v > ma60_v else -1.0
+            pts += 1.0 if ma60_v > ma120_v else -1.0
+            out["mtf"] = round(clamp(pts / 3.0), 3)
+
+    # 8. liqGuard: 直近20営業日の中央値売買代金（円換算可能なら円基準）
+    if "Volume" in df.columns and len(df) >= 20:
+        vol = pd.to_numeric(df["Volume"], errors="coerce")
+        dv = (close * vol).iloc[-20:].dropna()
+        if len(dv) >= 10:
+            med_dv = safe_float(dv.median())
+            if med_dv is not None and med_dv > 0:
+                dv_jpy = med_dv * fx_to_jpy if (fx_to_jpy is not None and fx_to_jpy > 0) else med_dv
+                # 1億円(1e8)を0付近、100億円(1e10)以上を+1、100万円(1e6)以下を-1に正規化
+                if dv_jpy > 0:
+                    out["liqGuard"] = round(clamp((math.log10(dv_jpy) - 8.0) / 2.0), 3)
+
+    # 9. flow: 出来高加重の資金流入傾向 (20日OBV傾き)
+    if "Volume" in df.columns and len(df) >= 25:
+        vol = pd.to_numeric(df["Volume"], errors="coerce").fillna(0.0)
+        d_close = close.diff().fillna(0.0)
+        signed_vol = (np.sign(d_close) * vol).iloc[-20:]
+        tot_vol = float(vol.iloc[-20:].sum())
+        if tot_vol > 0:
+            flow_ratio = float(signed_vol.sum()) / tot_vol
+            out["flow"] = round(clamp(flow_ratio * 2.2), 3)
+
     return out
 
 
-def fetch_batch(meta_list: List[Dict[str, str]], batch_size: int = 150, pause_sec: float = 0.35) -> List[Dict]:
+def fetch_batch(meta_list: List[Dict[str, str]], batch_size: int = 150, pause_sec: float = 0.35, fx_map: Optional[Dict[str, float]] = None) -> List[Dict]:
     results: List[Dict] = []
     total = len(meta_list)
     for start in range(0, total, batch_size):
@@ -522,7 +569,7 @@ def fetch_batch(meta_list: List[Dict[str, str]], batch_size: int = 150, pause_se
                     sub = data[sym]
                 else:
                     sub = data
-                ind = compute_real_indicators(sub)
+                ind = compute_real_indicators(sub, (fx_map or {}).get(meta.get("currency", ""), None))
                 if not ind:
                     continue
                 rec = dict(meta)
@@ -562,6 +609,31 @@ def merge_shards(merge_dir: str, out_file: str) -> None:
                     merged.append(rec)
         except Exception as e:
             print(f"[MERGE] 読み込みスキップ {f}: {e}")
+    # 10. crossSec: 全銘柄マージ後の地域×セクター（件数不足時は地域内）3M相対強度パーセンタイル
+    from collections import defaultdict
+    grp_rs = defaultdict(list)
+    reg_rs = defaultdict(list)
+    for rec in merged:
+        a3 = rec.get("actual3m")
+        if isinstance(a3, (int, float)) and math.isfinite(a3):
+            grp_rs[(rec.get("region", ""), rec.get("sector", ""))].append(a3)
+            reg_rs[rec.get("region", "")].append(a3)
+    for k in grp_rs:
+        grp_rs[k].sort()
+    for k in reg_rs:
+        reg_rs[k].sort()
+    import bisect
+    for rec in merged:
+        a3 = rec.get("actual3m")
+        if not (isinstance(a3, (int, float)) and math.isfinite(a3)):
+            continue
+        arr = grp_rs[(rec.get("region", ""), rec.get("sector", ""))]
+        if len(arr) < 10:
+            arr = reg_rs[rec.get("region", "")]
+        if len(arr) >= 5:
+            rank = bisect.bisect_right(arr, a3) / len(arr)
+            rec["crossSec"] = round(clamp(rank * 2.0 - 1.0), 3)
+
     out_path = pathlib.Path(out_file)
     out_path.write_text(json.dumps(merged, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
     size_mb = round(out_path.stat().st_size / (1024 * 1024), 2)
@@ -599,8 +671,8 @@ def main() -> None:
 
     print(f"[TOTAL:{args.shard}] 重複除去後: 実在 {len(uniq)} 銘柄を取得開始")
     t0 = time.time()
-    _ = fetch_fx_rates()
-    results = fetch_batch(uniq, batch_size=max(20, args.batch_size))
+    fx_map = fetch_fx_rates()
+    results = fetch_batch(uniq, batch_size=max(20, args.batch_size), fx_map=fx_map)
 
     out_path = pathlib.Path(args.out)
     out_path.write_text(json.dumps(results, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
