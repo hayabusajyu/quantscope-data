@@ -1,0 +1,46 @@
+name: Update QuantScope Fast Top (Hourly)
+
+on:
+  schedule:
+    # 平日（月〜金）毎時20分に軽量更新（主要約1,000銘柄の直近終値・前日比のみ）
+    - cron: '20 * * * 1-5'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  fast-update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install yfinance pandas numpy requests lxml
+
+      - name: Fetch fast top universe (5d prices)
+        run: |
+          python fetch_quantscope_fast.py --batch-size 150 --out quantscope_realtime_top.json
+
+      - name: Commit and push updated fast JSON
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add quantscope_realtime_top.json
+          if git diff --staged --quiet; then
+            echo "変更なし（コミットをスキップ）"
+          else
+            git commit -m "chore: fast-update quantscope_realtime_top.json ($(date -u +'%Y-%m-%d %H:%M UTC'))"
+            git pull --rebase origin main
+            git push
+          fi
