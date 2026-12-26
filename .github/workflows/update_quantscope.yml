@@ -30,7 +30,7 @@ jobs:
       - name: Install dependencies
         run: |
           pip install --upgrade pip
-          pip install yfinance pandas numpy requests openpyxl lxml
+          pip install yfinance pandas numpy requests openpyxl xlrd lxml
 
       - name: Fetch shard (${{ matrix.shard }})
         run: |
@@ -59,7 +59,7 @@ jobs:
           python-version: '3.11'
 
       - name: Install dependencies
-        run: pip install yfinance pandas numpy requests openpyxl lxml
+        run: pip install yfinance pandas numpy requests openpyxl xlrd lxml
 
       - name: Download all shards
         uses: actions/download-artifact@v4
