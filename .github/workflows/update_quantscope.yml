@@ -4,7 +4,7 @@ on:
   schedule:
     # 毎週 月〜金 日本時間 07:15 (UTC 22:15 日〜木) に自動実行
     - cron: '15 22 * * 0-4'
-  workflow_dispatch: # GitHub画面から手動で「Run workflow」も実行可能
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -12,7 +12,7 @@ permissions:
 jobs:
   fetch-and-commit:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
@@ -28,9 +28,9 @@ jobs:
           pip install --upgrade pip
           pip install yfinance pandas numpy requests openpyxl lxml
 
-      - name: Fetch real stock data (S&P500 + JPX)
+      - name: Fetch max real global stock universe (~6,000+ stocks)
         run: |
-          python fetch_quantscope_real.py --preset all --max-jp 4500 --out quantscope_real_universe.json
+          python fetch_quantscope_real.py --preset max --max-jp 5000 --batch-size 150 --out quantscope_real_universe.json
 
       - name: Commit and push updated JSON
         run: |
