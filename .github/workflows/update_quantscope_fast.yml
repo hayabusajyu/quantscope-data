@@ -1,9 +1,9 @@
-name: Update QuantScope Fast Top (Hourly)
+name: Update QuantScope Fast Top (Every 15m)
 
 on:
   schedule:
-    # 平日（月〜金）毎時20分に軽量更新（主要約1,000銘柄の直近終値・前日比のみ）
-    - cron: '20 * * * 1-5'
+    # 平日（月〜金）15分ごとに軽量更新（主要約1,000銘柄の直近終値・前日比のみ・Public無料枠）
+    - cron: '*/15 * * * 1-5'
   workflow_dispatch:
 
 permissions:
