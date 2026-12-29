@@ -767,10 +767,14 @@ def fetch_ca_mid() -> List[Dict[str, str]]:
 
 
 def fetch_in_mid() -> List[Dict[str, str]]:
-    """追加シャード in_bse_more: インド NIFTY 500 / Midcap拡大"""
+    """追加シャード in_bse_more: インド BSE SENSEX / NIFTY主要銘柄 (.BO/.NS補完)"""
     out: List[Dict[str, str]] = []
-    out.extend(scrape_wiki_index("IN:NIFTY500", "https://en.wikipedia.org/wiki/NIFTY_500",
-                                 ["ticker", "symbol"], norm_with_suffix(".NS"), "IN", "INR"))
+    out.extend(scrape_wiki_index("IN:BSE_SENSEX", "https://en.wikipedia.org/wiki/BSE_SENSEX",
+                                 ["symbol", "ticker", "bse code", "code"], norm_with_suffix(".BO"), "IN", "INR"))
+    out.extend(scrape_wiki_index("IN:NIFTY50_BO", "https://en.wikipedia.org/wiki/NIFTY_50",
+                                 ["symbol", "ticker"], norm_with_suffix(".NS"), "IN", "INR"))
+    out.extend(scrape_wiki_index("IN:NIFTYNEXT50_BO", "https://en.wikipedia.org/wiki/NIFTY_Next_50",
+                                 ["symbol", "ticker"], norm_with_suffix(".NS"), "IN", "INR"))
     return out
 
 
