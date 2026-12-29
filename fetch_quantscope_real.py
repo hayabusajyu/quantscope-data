@@ -23,6 +23,7 @@ import pathlib
 import re
 import sys
 import time
+from io import StringIO
 from typing import Callable, Dict, List, Optional
 
 import numpy as np
@@ -693,8 +694,6 @@ def fetch_eu_nordic_adr() -> List[Dict[str, str]]:
                                  ["ticker", "symbol"], norm_with_suffix(".AS"), "EU", "EUR"))
     out.extend(scrape_wiki_index("EU:SMI_MID", "https://en.wikipedia.org/wiki/SMIM",
                                  ["ticker", "symbol"], norm_with_suffix(".SW"), "EU", "CHF"))
-    out.extend(scrape_wiki_index("EU:BEL_MID", "https://en.wikipedia.org/wiki/BEL_Mid",
-                                 ["ticker", "symbol"], norm_with_suffix(".BR"), "EU", "EUR"))
     out.extend(scrape_wiki_index("EU:OMX_S30", "https://en.wikipedia.org/wiki/OMX_Stockholm_30",
                                  ["ticker", "symbol"], norm_with_suffix(".ST"), "EU", "SEK"))
     out.extend(scrape_wiki_index("EU:OMX_H25", "https://en.wikipedia.org/wiki/OMX_Helsinki_25",
@@ -737,8 +736,6 @@ def fetch_sea_me_af() -> List[Dict[str, str]]:
     out: List[Dict[str, str]] = []
     out.extend(scrape_wiki_index("ASIA:SET100", "https://en.wikipedia.org/wiki/SET50_Index_and_SET100_Index",
                                  ["ticker", "symbol"], norm_with_suffix(".BK"), "ASIA", "USD"))
-    out.extend(scrape_wiki_index("ASIA:IDX80", "https://en.wikipedia.org/wiki/IDX80",
-                                 ["ticker", "code", "symbol"], norm_with_suffix(".JK"), "ASIA", "USD"))
     out.extend(scrape_wiki_index("ASIA:KLCI", "https://en.wikipedia.org/wiki/FTSE_Bursa_Malaysia_KLCI",
                                  ["ticker", "code", "symbol"], norm_with_suffix(".KL"), "ASIA", "USD"))
     out.extend(scrape_wiki_index("ASIA:STI", "https://en.wikipedia.org/wiki/Straits_Times_Index",
@@ -773,8 +770,6 @@ def fetch_in_mid() -> List[Dict[str, str]]:
     """追加シャード in_bse_more: インド NIFTY 500 / Midcap拡大"""
     out: List[Dict[str, str]] = []
     out.extend(scrape_wiki_index("IN:NIFTY500", "https://en.wikipedia.org/wiki/NIFTY_500",
-                                 ["ticker", "symbol"], norm_with_suffix(".NS"), "IN", "INR"))
-    out.extend(scrape_wiki_index("IN:NIFTY_MID150", "https://en.wikipedia.org/wiki/NIFTY_Midcap_150",
                                  ["ticker", "symbol"], norm_with_suffix(".NS"), "IN", "INR"))
     return out
 
@@ -828,7 +823,7 @@ def fetch_asia_em_more() -> List[Dict[str, str]]:
                                  ["ticker", "symbol", "stock code"], norm_with_suffix(".SI"), "HK", "SGD"))
     out.extend(scrape_wiki_index("SEA:KLCI", "https://en.wikipedia.org/wiki/FTSE_Bursa_Malaysia_KLCI",
                                  ["ticker", "symbol", "code"], norm_with_suffix(".KL"), "HK", "MYR"))
-    out.extend(scrape_wiki_index("SEA:SET50", "https://en.wikipedia.org/wiki/SET50_and_SET100_Indices",
+    out.extend(scrape_wiki_index("SEA:SET50", "https://en.wikipedia.org/wiki/SET50_Index_and_SET100_Index",
                                  ["symbol", "ticker"], norm_with_suffix(".BK"), "HK", "THB"))
     out.extend(scrape_wiki_index("SEA:LQ45", "https://en.wikipedia.org/wiki/LQ45",
                                  ["ticker", "symbol", "code"], norm_with_suffix(".JK"), "HK", "IDR"))
