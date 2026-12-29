@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [jp, us_nasdaq, us_other, cn, global]
+        shard: [jp, us_nasdaq, us_other, cn, cn_all, global, global_ex, in_nse, tw_all, kr_all, eu_more, latam_apac, us_otc_adr, eu_nordic_adr, hk_expand, sea_me_af, ca_mid, in_bse_more, au_nz_all, eu_small_adr, us_sp_all, asia_em_more, eu_core_all, global_etf_macro]
 
     steps:
       - name: Checkout repository
@@ -31,6 +31,7 @@ jobs:
         run: |
           pip install --upgrade pip
           pip install yfinance pandas numpy requests openpyxl xlrd lxml
+          if [ "${{ matrix.shard }}" = "cn_all" ]; then pip install akshare || true; fi
 
       - name: Fetch shard (${{ matrix.shard }})
         run: |
@@ -47,7 +48,7 @@ jobs:
     needs: fetch-shard
     if: always()
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 25
 
     steps:
       - name: Checkout repository
