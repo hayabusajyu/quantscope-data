@@ -30,7 +30,7 @@ import pandas as pd
 import requests
 import yfinance as yf
 
-USER_AGENT = "Mozilla/5.0 (compatible; QuantScopeFetcher/3.0)"
+USER_AGENT = "QuantScopeFetcher/3.0 (+https://github.com/hayabusajyu/quantscope-data) requests"
 JPX_LIST_PAGE = "https://www.jpx.co.jp/markets/statistics-equities/misc/01.html"
 NASDAQ_LISTED_URL = "https://www.nasdaqtrader.com/dynamic/symdir/nasdaqlisted.txt"
 OTHER_LISTED_URL = "https://www.nasdaqtrader.com/dynamic/symdir/otherlisted.txt"
@@ -96,21 +96,45 @@ def safe_float(v) -> Optional[float]:
 
 
 def fetch_html_tables(url: str) -> List[pd.DataFrame]:
-    r = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=25)
-    r.raise_for_status()
-    return pd.read_html(r.text)
+    last_err = None
+    for attempt in range(3):
+        try:
+            r = requests.get(url, headers={"User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.9"}, timeout=25)
+            if r.status_code == 429 or r.status_code >= 500:
+                time.sleep(1.5 * (attempt + 1))
+                last_err = RuntimeError(f"HTTP {r.status_code}")
+                continue
+            r.raise_for_status()
+            return pd.read_html(StringIO(r.text))
+        except Exception as e:
+            last_err = e
+            time.sleep(1.0 * (attempt + 1))
+    raise last_err if last_err else RuntimeError(f"Failed to fetch {url}")
 
 
 def scrape_wiki_index(
     label: str,
     url: str,
     ticker_cols: List[str],
-    name_cols: List[str],
-    sector_cols: List[str],
+    name_cols,
+    sector_cols,
     region: str,
-    currency: str,
-    normalize_fn: Callable[[str], str],
+    currency: Optional[str] = None,
+    normalize_fn: Optional[Callable[[str], str]] = None,
 ) -> List[Dict[str, str]]:
+    # 6引数形式 (label, url, ticker_cols, normalize_fn, region, currency) を自動判定して互換処理
+    if callable(name_cols) and normalize_fn is None:
+        normalize_fn = name_cols
+        real_region = str(sector_cols)
+        real_currency = str(region)
+        region = real_region
+        currency = real_currency
+        name_cols = ["Company", "Company name", "Name", "Security", "Constituent", "Stock"]
+        sector_cols = ["Sector", "Industry", "GICS Sector", "ICB Sector", "Prime Standard sector"]
+    if currency is None:
+        currency = "USD"
+    if normalize_fn is None:
+        normalize_fn = lambda s: s.strip().upper()
     try:
         tables = fetch_html_tables(url)
         target_df = None
@@ -954,8 +978,12 @@ def fetch_india_nse_all() -> List[Dict[str, str]]:
         return rows
     except Exception as e:
         print(f"[IN:NSE_ALL] 公式CSV取得失敗、NIFTY主要銘柄へフォールバック ({e})")
-        return scrape_wiki_index("IN:NIFTY50", "https://en.wikipedia.org/wiki/NIFTY_50",
-                                 ["ticker", "symbol"], norm_with_suffix(".NS"), "IN", "INR")
+        fb = []
+        fb.extend(scrape_wiki_index("IN:NIFTY50", "https://en.wikipedia.org/wiki/NIFTY_50",
+                                    ["ticker", "symbol"], norm_with_suffix(".NS"), "IN", "INR"))
+        fb.extend(scrape_wiki_index("IN:NIFTYNEXT50", "https://en.wikipedia.org/wiki/NIFTY_Next_50",
+                                    ["ticker", "symbol"], norm_with_suffix(".NS"), "IN", "INR"))
+        return fb
 
 
 def enrich_top_fundamentals(merged: List[Dict], limit: int = 300) -> int:
