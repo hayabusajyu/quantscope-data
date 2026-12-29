@@ -612,39 +612,56 @@ def fetch_eu_more() -> List[Dict[str, str]]:
 def fetch_latam_apac() -> List[Dict[str, str]]:
     """追加シャード latam_apac: 台湾TPEx(OTC)公式OpenAPI + 中南米・ASX拡大"""
     out: List[Dict[str, str]] = []
-    # Taiwan TPEx official OpenAPI (~800+ .TWO stocks)
+    # Taiwan TPEx official OpenAPI (~800+ .TWO stocks) with retry
     tpex_url = "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes"
-    try:
-        r = requests.get(tpex_url, headers={"User-Agent": USER_AGENT}, timeout=25)
-        r.raise_for_status()
-        data = r.json()
-        tpex_cnt = 0
-        if isinstance(data, list):
-            for item in data:
-                code = str(item.get("SecuritiesCompanyCode", "")).strip()
-                name = str(item.get("CompanyName", code)).strip()[:40] or code
-                if re.fullmatch(r"\d{4}", code):
-                    out.append({
-                        "ticker": f"{code}.TWO",
-                        "name": name,
-                        "region": "TW",
-                        "sector": "TPEx",
-                        "currency": "TWD",
-                    })
-                    tpex_cnt += 1
-        print(f"[TW:TPEX_ALL] 公式OpenAPIから実在 {tpex_cnt} 銘柄取得")
-    except Exception as e:
-        print(f"[TW:TPEX_ALL] スキップ ({e})")
+    tpex_cnt = 0
+    for attempt in range(2):
+        try:
+            r = requests.get(tpex_url, headers={"User-Agent": USER_AGENT}, timeout=40)
+            r.raise_for_status()
+            data = r.json()
+            if isinstance(data, list):
+                for item in data:
+                    code = str(item.get("SecuritiesCompanyCode", "")).strip()
+                    name = str(item.get("CompanyName", code)).strip()[:40] or code
+                    if re.fullmatch(r"\d{4}", code):
+                        out.append({
+                            "ticker": f"{code}.TWO",
+                            "name": name,
+                            "region": "TW",
+                            "sector": "TPEx",
+                            "currency": "TWD",
+                        })
+                        tpex_cnt += 1
+            print(f"[TW:TPEX_ALL] 公式OpenAPIから実在 {tpex_cnt} 銘柄取得")
+            break
+        except Exception as e:
+            if attempt == 1:
+                print(f"[TW:TPEX_ALL] スキップ ({e})")
+            else:
+                time.sleep(2.0)
 
-    # Brazil / Mexico / Chile / Australia expansion
-    out.extend(scrape_wiki_index("BR:IBRX", "https://en.wikipedia.org/wiki/IBrX",
-                                 ["ticker", "symbol"], norm_with_suffix(".SA"), "BR", "BRL"))
-    out.extend(scrape_wiki_index("MX:IPC", "https://en.wikipedia.org/wiki/S%26P/BMV_IPC",
-                                 ["ticker", "symbol"], norm_with_suffix(".MX"), "BR", "USD"))
-    out.extend(scrape_wiki_index("CL:IPSA", "https://en.wikipedia.org/wiki/S%26P_CLX_IPSA",
-                                 ["ticker", "symbol"], norm_with_suffix(".SN"), "BR", "USD"))
-    out.extend(scrape_wiki_index("AU:ASX300", "https://en.wikipedia.org/wiki/S%26P/ASX_300",
-                                 ["ticker", "code", "symbol"], norm_with_suffix(".AX"), "ASIA", "AUD"))
+    # Working Wikipedia index URLs (404 URLs replaced)
+    out.extend(scrape_wiki_index("BR:IBOV_EX", "https://en.wikipedia.org/wiki/List_of_companies_in_the_Ibovespa",
+                                 ["ticker", "symbol", "code"], norm_with_suffix(".SA"), "BR", "BRL"))
+    out.extend(scrape_wiki_index("MX:IPC_EX", "https://en.wikipedia.org/wiki/%C3%8Dndice_de_Precios_y_Cotizaciones",
+                                 ["ticker", "symbol"], norm_with_suffix(".MX"), "BR", "MXN"))
+    out.extend(scrape_wiki_index("AU:ASX200_LA", "https://en.wikipedia.org/wiki/S%26P/ASX_200",
+                                 ["code", "ticker", "symbol"], norm_asx, "ASIA", "AUD"))
+    # Core real LATAM fallback so a TPEx timeout never fails the whole shard
+    for tk, nm, rg, sc, cur in [
+        ("PETR4.SA", "Petrobras", "BR", "Energy", "BRL"),
+        ("VALE3.SA", "Vale", "BR", "Materials", "BRL"),
+        ("ITUB4.SA", "Itau Unibanco", "BR", "FinTech", "BRL"),
+        ("BBDC4.SA", "Banco Bradesco", "BR", "FinTech", "BRL"),
+        ("WEGE3.SA", "WEG", "BR", "Industrials", "BRL"),
+        ("ABEV3.SA", "Ambev", "BR", "Consumer", "BRL"),
+        ("FEMSAUBD.MX", "FEMSA", "BR", "Consumer", "MXN"),
+        ("WALMEX.MX", "Walmart de Mexico", "BR", "Consumer", "MXN"),
+        ("AMXB.MX", "America Movil", "BR", "PowerGrid", "MXN"),
+        ("GFNORTEO.MX", "Grupo Financiero Banorte", "BR", "FinTech", "MXN"),
+    ]:
+        out.append({"ticker": tk, "name": nm, "region": rg, "sector": sc, "currency": cur})
     return out
 
 
