@@ -2,7 +2,7 @@ name: Update QuantScope Real Stock Data
 
 on:
   schedule:
-    # 毎週 月〜金 日本時間 07:15 (UTC 22:15 日〜木) に5並列で自動実行
+    # 毎週 月〜金 日本時間 07:15 (UTC 22:15 日〜木) に24並列で自動実行
     - cron: '15 22 * * 0-4'
   workflow_dispatch:
 
@@ -80,5 +80,6 @@ jobs:
             echo "変更なし（コミットをスキップ）"
           else
             git commit -m "chore: auto-update 10k+ quantscope_real_universe.json ($(date -u +'%Y-%m-%d %H:%M UTC'))"
+            git pull --rebase --autostash origin main
             git push
           fi
